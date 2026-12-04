@@ -1838,14 +1838,18 @@ mod tests {
     }
 
     fn have_ffmpeg() -> Option<ShrinkBins> {
-        let ffmpeg = which_on_path(exe_name("ffmpeg")).or_else(|| {
-            [
-                "C:\\Users\\feel\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg.Shared_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-9.0.1-full_build-shared\\bin\\ffmpeg.exe",
-            ]
-            .into_iter()
+        // FFMPEG_PATH overrides; the winget fallback keeps this dev
+        // machine's e2e tests running where ffmpeg is not on PATH.
+        let ffmpeg = std::env::var_os("FFMPEG_PATH")
+            .filter(|p| Path::new(p).is_file())
             .map(PathBuf::from)
-            .find(|p| p.is_file())
-        })?;
+            .or_else(|| which_on_path(exe_name("ffmpeg")))
+            .or_else(|| {
+                ["C:\\Users\\feel\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg.Shared_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-9.0.1-full_build-shared\\bin\\ffmpeg.exe"]
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .find(|p| p.is_file())
+            })?;
         let bins = resolve_bins(ffmpeg);
         bins.ffprobe.as_deref()?.is_file().then_some(bins)
     }

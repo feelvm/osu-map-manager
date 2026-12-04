@@ -7845,10 +7845,18 @@ fn load_background_image(path: &Path) -> Result<egui::ColorImage> {
         return Ok(image);
     }
 
-    let image = image::io::Reader::open(path)
+    // Backgrounds come from untrusted beatmap files; cap the decode so a
+    // hostile image fails with an error instead of OOMing the worker.
+    let mut limits = image::io::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    let mut reader = image::io::Reader::open(path)
         .with_context(|| format!("opening {}", path.display()))?
         .with_guessed_format()
-        .with_context(|| format!("detecting image format for {}", path.display()))?
+        .with_context(|| format!("detecting image format for {}", path.display()))?;
+    reader.limits(limits);
+    let image = reader
         .decode()
         .with_context(|| format!("decoding {}", path.display()))?
         .thumbnail(1200, 675)
@@ -9546,6 +9554,22 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn background_decode_rejects_oversized_images() {
+        let dir = unique_temp_dir("bg-limits");
+        let path = dir.join("huge.png");
+        // 20000x1: the header claims a width past the decode cap, so the
+        // limits check must fire before any pixel row is decoded.
+        let img = image::RgbaImage::from_raw(20_000, 1, vec![0; 20_000 * 4]).unwrap();
+        img.save(&path).unwrap();
+        let err = load_background_image(&path).unwrap_err();
+        assert!(
+            format!("{err:#}").to_lowercase().contains("limit"),
+            "expected a limits error, got: {err:#}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

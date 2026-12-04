@@ -28,3 +28,8 @@ backend/cloudflare-worker/.wrangler/
 backend/cloudflare-worker/.dev.vars
 
 /installers/windows/target
+
+# Stray build-output logs from local clippy/test runs
+*.err
+*.log
+*.out
