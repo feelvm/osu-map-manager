@@ -8,6 +8,17 @@ results into osu!'s `collection.db`.
 > Looking for per-page details, safety rules, caches and edge cases? See
 > [TECHNICAL.md](TECHNICAL.md).
 
+## Screenshots
+
+| | |
+| :---: | :---: |
+| **Library**<br>Search, filter and preview your local maps. | **Collections**<br>Review, edit and auto-add to collections. |
+| ![Library page](docs/screenshots/library.png) | ![Collections page](docs/screenshots/collections.png) |
+| **Fix & update**<br>Repair missing files, update outdated maps, remove extra modes. | **Shrink files**<br>See how much disk space compression saves. |
+| ![Fix & update page](docs/screenshots/fix-update.png) | ![Shrink files page](docs/screenshots/shrink-files.png) |
+| **Backgrounds**<br>Apply one image as every map's background. | **Skins**<br>Preview installed skins and remix their elements. |
+| ![Backgrounds page](docs/screenshots/backgrounds.png) | ![Skins page](docs/screenshots/skins.png) |
+
 ## Features
 
 - Find maps in your local library with osu!-style filters, and preview map backgrounds and audio (via FFmpeg).
