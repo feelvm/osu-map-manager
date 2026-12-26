@@ -5,7 +5,7 @@ already installed on your Windows PC. Scan your `Songs` folder, filter maps by
 artist, title, mapper, star rating, length, mode and more, then write the
 results into osu!'s `collection.db`.
 
-> Looking for per-tab details, safety rules, caches and edge cases? See
+> Looking for per-page details, safety rules, caches and edge cases? See
 > [TECHNICAL.md](TECHNICAL.md).
 
 ## Features
@@ -15,8 +15,8 @@ results into osu!'s `collection.db`.
 - Export a TSV list of selected maps.
 - Detect maps with missing audio or backgrounds and repair the affected beatmapsets — presets you deleted on purpose can be ignored.
 - Update outdated maps from the online versions, and delete natively mapped taiko/catch/mania `.osu` files you don't want.
-- Shrink Beatmap Assets: compress audio, videos, images and skins to save disk, with backups and undo.
-- Skin Editor: preview installed skins and remix their elements.
+- Shrink files: compress audio, videos, images and skins to save disk, with backups and undo.
+- Skins: preview installed skins and remix their elements.
 - Backgrounds: set one image as the background of every beatmap without touching `.osu`/`.osb` files (undo included).
 - Update the app itself from GitHub Releases.
 
@@ -59,13 +59,14 @@ The result is `installers/windows/target/release/osu-map-manager-setup.exe`.
 
 ## Usage
 
-The app is organized into tabs: `Library`, `Collections`, `Fix maps`, `Shrink`,
-`Skin Editor`, and `Backgrounds`.
+Pages are listed in the left sidebar: `Library`, `Collections`, `Fix & update`,
+`Shrink files`, `Backgrounds`, and `Skins`. The bottom of the sidebar always shows
+your osu! library folder, your osu! sign-in and the app version.
 
-1. Click `Load my maps` to read your installed beatmaps.
-2. Add filters to find the maps you want.
-3. Select the maps you want in the collection.
-4. Choose a collection name and click `Apply`.
+1. Click `Load my maps` in the sidebar to read your installed beatmaps.
+2. On the `Library` page, type in the search box or drag the filter sliders.
+3. Tick the maps you want (or `Select all`).
+4. Click `Add to collection` and pick an existing collection or `New collection…`.
 
 ## License
 

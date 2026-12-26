@@ -67,7 +67,7 @@
 //! draw at game scale (plus the game's 0.8x number downscale), so the baked-in
 //! circle lands where the game puts it instead of shrinking to a dot.
 
-use crate::{app::muted_label, app::section_frame};
+use crate::ui;
 use anyhow::{Context as _, Result};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -2381,10 +2381,6 @@ pub struct SkinEditorState {
     /// hiding A's failsound then selecting B would still show A's message
     /// under B.
     failsound_status_for: Option<PathBuf>,
-    /// Skin path the armed failsound hide belongs to. Hiding needs two
-    /// clicks (arm, then confirm); pinning the arm to the skin path disarms
-    /// it as soon as another skin is selected.
-    failsound_armed_for: Option<PathBuf>,
     /// Rename edit buffer, prefilled with the selected skin's folder name.
     rename_edit: String,
     /// Skin folder the rename buffer was prefilled for; selecting another
@@ -2400,11 +2396,11 @@ pub struct SkinEditorState {
     /// delete attempt.
     delete_status: Option<String>,
     delete_ok: bool,
-    /// Skin path the armed delete confirmation belongs to. Deleting needs
-    /// two clicks (arm, then confirm); pinning the arm to the skin path
-    /// keeps it attached to the skin it was armed on, like the failsound
-    /// hide arm above.
-    delete_armed_for: Option<PathBuf>,
+    /// Open delete confirmation: (label, skin folder).
+    delete_dialog: Option<(String, PathBuf)>,
+    /// Skin the user clicked while holding unsaved picks; a dialog asks
+    /// before switching discards them.
+    pending_select: Option<usize>,
     /// Skin folder to select once the in-flight scan lands (used after
     /// saving, which creates a new versioned folder the old index can't
     /// point at).
@@ -2446,7 +2442,6 @@ impl SkinEditorState {
             failsound_status: None,
             failsound_ok: false,
             failsound_status_for: None,
-            failsound_armed_for: None,
             rename_edit: String::new(),
             rename_edit_for: None,
             rename_status: None,
@@ -2454,7 +2449,8 @@ impl SkinEditorState {
             rename_status_for: None,
             delete_status: None,
             delete_ok: false,
-            delete_armed_for: None,
+            delete_dialog: None,
+            pending_select: None,
             pending_select_folder: None,
             imported: BTreeMap::new(),
             import_status: None,
@@ -2532,10 +2528,10 @@ impl SkinEditorState {
         self.skins = result.skins;
         self.pool = result.pool;
         self.cursor_sets = result.cursor_sets;
-        // A rescan refreshes every skin's file list — drop pending hide and
-        // delete confirmations rather than acting on stale paths.
-        self.failsound_armed_for = None;
-        self.delete_armed_for = None;
+        // A rescan refreshes every skin's file list — drop pending delete
+        // and switch confirmations rather than acting on stale paths.
+        self.delete_dialog = None;
+        self.pending_select = None;
         let wanted = self.pending_select_folder.take().or(previous_folder);
         self.selected = wanted
             .and_then(|folder| {
@@ -2793,51 +2789,135 @@ impl SkinEditorState {
         self.save_dialog_open = true;
     }
 
-    /// The save dialog itself; call every frame from the app update loop.
-    pub fn show_save_dialog(&mut self, ctx: &egui::Context) {
+    /// Dialogs owned by the skin editor; call every frame from the app loop.
+    pub fn show_dialogs(&mut self, ctx: &egui::Context) {
+        self.show_save_dialog(ctx);
+        self.show_delete_dialog(ctx);
+        self.show_switch_dialog(ctx);
+    }
+
+    fn change_count(&self) -> usize {
+        self.overrides.len() + usize::from((self.cursor_resize - 1.0).abs() > 1e-3)
+    }
+
+    /// Focus another skin. Unsaved picks would be lost, so that asks first.
+    fn select_skin(&mut self, index: usize) {
+        if self.selected == Some(index) {
+            return;
+        }
+        if self.change_count() > 0 {
+            self.pending_select = Some(index);
+        } else {
+            self.selected = Some(index);
+            self.reset_picks();
+        }
+    }
+
+    fn show_save_dialog(&mut self, ctx: &egui::Context) {
         if !self.save_dialog_open {
             return;
         }
-        let mut close = false;
-        let mut confirm = false;
-        egui::Window::new("Save skin copy?")
-            .collapsible(false)
-            .resizable(false)
-            .default_width(360.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label("This creates a new skin folder — your original skin is not modified.");
-                ui.add_space(6.0);
-                ui.scope(|ui| {
-                    ui.visuals_mut().override_text_color = None;
-                    ui.add_sized(
-                        [ui.available_width().max(120.0), 28.0],
-                        egui::TextEdit::singleline(&mut self.save_dialog_name)
-                            .hint_text("New skin name")
-                            .vertical_align(egui::Align::Center),
-                    );
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
-                        close = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.save_dialog_name.trim().is_empty(),
-                            egui::Button::new("Save copy"),
-                        )
-                        .clicked()
-                    {
-                        confirm = true;
-                    }
-                });
-            });
-        if close || confirm {
-            self.save_dialog_open = false;
+        let changes = self.change_count();
+        let base = self
+            .selected_skin()
+            .map(|skin| skin.display_name.clone())
+            .unwrap_or_default();
+        let choice = ui::modal(ctx, "skin_save", "Save as a new skin", 420.0, |ui| {
+            ui.label(ui::muted(format!(
+                "Copies “{base}” with your {} into a new skin folder. The original skin is not modified.",
+                plural_word(changes, "change", "changes")
+            )));
+            ui.add_space(4.0);
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut self.save_dialog_name)
+                    .hint_text("New skin name")
+                    .desired_width(f32::INFINITY)
+                    .margin(egui::vec2(8.0, 6.0)),
+            );
+            if ui.memory(|memory| memory.focused().is_none()) {
+                response.request_focus();
+            }
+            ui::dialog_buttons(ui, ui::primary("Save skin"), !self.save_dialog_name.trim().is_empty())
+        })
+        .unwrap_or(ui::DialogChoice::None);
+        match choice {
+            ui::DialogChoice::None => {}
+            ui::DialogChoice::Cancel => self.save_dialog_open = false,
+            ui::DialogChoice::Confirm => {
+                self.save_dialog_open = false;
+                self.start_save(self.save_dialog_name.trim().to_owned());
+            }
         }
-        if confirm {
-            self.start_save(self.save_dialog_name.trim().to_owned());
+    }
+
+    fn show_delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some((label, path)) = self.delete_dialog.clone() else {
+            return;
+        };
+        let choice = ui::modal(ctx, "skin_delete", "Delete skin?", 420.0, |ui| {
+            ui.label(ui::muted(format!(
+                "“{label}” and every file in it are deleted from your Skins folder, and osu! \
+                 no longer lists it. This cannot be undone."
+            )));
+            ui::dialog_buttons(ui, ui::danger("Delete skin"), !self.scan_in_flight)
+        })
+        .unwrap_or(ui::DialogChoice::None);
+        match choice {
+            ui::DialogChoice::None => {}
+            ui::DialogChoice::Cancel => self.delete_dialog = None,
+            ui::DialogChoice::Confirm => {
+                self.delete_dialog = None;
+                match delete_skin(&path) {
+                    Ok(()) => {
+                        // The rescan drops picks pointing at the deleted
+                        // files and falls back to a neighbouring skin.
+                        self.force_rescan = true;
+                        self.delete_ok = true;
+                        self.delete_status = Some(format!("Deleted “{label}”."));
+                    }
+                    Err(err) => {
+                        self.delete_ok = false;
+                        self.delete_status = Some(format!("Delete failed: {err:#}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn show_switch_dialog(&mut self, ctx: &egui::Context) {
+        let Some(index) = self.pending_select else {
+            return;
+        };
+        let changes = self.change_count();
+        let base = self
+            .selected_skin()
+            .map(|skin| skin.display_name.clone())
+            .unwrap_or_default();
+        let choice = ui::modal(
+            ctx,
+            "skin_switch",
+            "Discard unsaved changes?",
+            420.0,
+            |ui| {
+                ui.label(ui::muted(format!(
+                "You have {} to “{base}” that are not saved yet. Switching skins starts over from \
+                 the other skin.",
+                plural_word(changes, "change", "changes")
+            )));
+                ui::dialog_buttons(ui, ui::danger("Discard and switch"), true)
+            },
+        )
+        .unwrap_or(ui::DialogChoice::None);
+        match choice {
+            ui::DialogChoice::None => {}
+            ui::DialogChoice::Cancel => self.pending_select = None,
+            ui::DialogChoice::Confirm => {
+                self.pending_select = None;
+                if index < self.skins.len() {
+                    self.selected = Some(index);
+                    self.reset_picks();
+                }
+            }
         }
     }
 
@@ -2869,189 +2949,140 @@ impl SkinEditorState {
         self.save_rx = Some(rx);
     }
 
-    // ── Sidebar ──
+    // ── Page ──
 
-    pub fn sidebar(
-        &mut self,
-        ui: &mut egui::Ui,
-        skins_dir: Option<&Path>,
-        cache_path: Option<&Path>,
-    ) {
+    /// The whole Skins page below its header: skin list on the left,
+    /// preview and element pickers on the right.
+    pub fn page(&mut self, ui: &mut egui::Ui, skins_dir: Option<&Path>, cache_path: Option<&Path>) {
         self.ensure_scanned(skins_dir, cache_path);
+        egui::SidePanel::left("skin_list")
+            .resizable(false)
+            .exact_width(264.0)
+            .frame(egui::Frame::none().inner_margin(egui::Margin {
+                left: 0.0,
+                right: 16.0,
+                top: 0.0,
+                bottom: 0.0,
+            }))
+            .show_inside(ui, |ui| self.skin_list(ui, skins_dir));
+        self.center(ui);
+    }
 
-        match skins_dir {
-            Some(dir) => scan_status(ui, "Skins folder", &dir.display().to_string()),
-            None => muted_label(
-                ui,
-                "Set your Songs folder in the Library tab so <osu root>/Skins can be located.",
-            ),
-        }
-        if ui
-            .add_enabled(!self.scan_in_flight, egui::Button::new("⟳ Rescan skins"))
-            .on_hover_text("Re-read the Skins folder and rebuild the asset pool")
-            .clicked()
-        {
-            self.force_rescan = true;
-        }
-        ui.add_space(4.0);
-
-        if self.scan_in_flight && self.skins.is_empty() {
-            ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new());
-                muted_label(ui, "Scanning skins…");
+    fn skin_list(&mut self, ui: &mut egui::Ui, skins_dir: Option<&Path>) {
+        ui.horizontal(|ui| {
+            ui::overline(ui, &plural_word(self.skins.len(), "skin", "skins"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        !self.scan_in_flight,
+                        egui::Button::new(ui::icon::REFRESH).small(),
+                    )
+                    .on_hover_text("Re-read the Skins folder")
+                    .clicked()
+                {
+                    self.force_rescan = true;
+                }
+                if self.scan_in_flight {
+                    ui.add(egui::Spinner::new().size(12.0));
+                }
             });
+        });
+        if let Some(dir) = skins_dir {
+            ui.add(
+                egui::Label::new(ui::faint(dir.display().to_string()).size(11.0)).truncate(true),
+            )
+            .on_hover_text(dir.display().to_string());
+        } else {
+            ui::hint(
+                ui,
+                "Set your osu! folder (bottom left) so the Skins folder can be found.",
+            );
             return;
         }
-        if self.scan_in_flight {
-            // Refresh with results already on screen: keep the list
-            // interactive and only note the background refresh.
-            ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new());
-                muted_label(ui, "Refreshing skins…");
-            });
-            ui.add_space(4.0);
+        ui.add_space(4.0);
+        if self.skins.is_empty() {
+            if !self.scan_in_flight {
+                ui::hint(ui, "No skins found in the Skins folder.");
+            }
+            return;
         }
 
         let time = ui.input(|input| input.time);
-        let skin_count = self.skins.len();
-        for index in 0..skin_count {
-            let row_selected = self.selected == Some(index);
-            // Allocate the row first (sizing needs no skin data), so
-            // off-screen rows skip the per-skin clones and decodes below.
-            let (rect, response) = ui
-                .allocate_ui(egui::vec2(ui.available_width(), 0.0), |ui| {
-                    let scene_h = ((ui.available_width() - 8.0) * 9.0 / 16.0).min(150.0);
-                    let scene_w = scene_h * 16.0 / 9.0;
-                    ui.allocate_exact_size(egui::vec2(scene_w, scene_h), egui::Sense::click())
-                })
-                .inner;
-
-            // Only pay for clones/decodes when the row is actually on screen.
-            if ui.clip_rect().intersects(rect.expand(60.0)) {
-                let (elements, combo_colours, render_opts) = {
+        let mut clicked: Option<usize> = None;
+        egui::ScrollArea::vertical()
+            .id_source("skin_list_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width() - 4.0);
+                for index in 0..self.skins.len() {
+                    let row_selected = self.selected == Some(index);
+                    let width = ui.available_width();
+                    let scene_h = (width * 9.0 / 16.0).min(140.0);
+                    let (rect, response) = ui.allocate_exact_size(
+                        egui::vec2(width, scene_h + 26.0),
+                        egui::Sense::click(),
+                    );
+                    let scene_rect =
+                        egui::Rect::from_min_size(rect.min, egui::vec2(width, scene_h));
+                    // Only pay for clones/decodes when the row is on screen.
+                    if ui.clip_rect().intersects(rect.expand(60.0)) {
+                        let (elements, combo_colours, render_opts) = {
+                            let skin = &self.skins[index];
+                            (
+                                skin.elements.clone(),
+                                skin.combo_colours.clone(),
+                                skin.render_opts,
+                            )
+                        };
+                        let assets = self.load_scene_assets(
+                            &elements,
+                            THUMB_DIM,
+                            combo_colours,
+                            render_opts,
+                            1.0,
+                        );
+                        let painter = ui.painter_at(scene_rect);
+                        draw_scene(&painter, scene_rect, &assets, time);
+                        let skin = &self.skins[index];
+                        let stroke = if row_selected {
+                            egui::Stroke::new(2.0_f32, ACCENT)
+                        } else if response.hovered() {
+                            egui::Stroke::new(1.0_f32, ui::BORDER_STRONG)
+                        } else {
+                            egui::Stroke::new(1.0_f32, ui::BORDER)
+                        };
+                        ui.painter().rect_stroke(scene_rect, ui::RADIUS, stroke);
+                        let name_pos = egui::pos2(rect.left() + 2.0, scene_rect.bottom() + 13.0);
+                        ui.painter().with_clip_rect(rect).text(
+                            name_pos,
+                            egui::Align2::LEFT_CENTER,
+                            &skin.display_name,
+                            egui::FontId::proportional(13.0),
+                            if row_selected { ACCENT } else { ui::TEXT },
+                        );
+                    }
                     let skin = &self.skins[index];
-                    (
-                        skin.elements.clone(),
-                        skin.combo_colours.clone(),
-                        skin.render_opts,
-                    )
-                };
-                let assets =
-                    self.load_scene_assets(&elements, THUMB_DIM, combo_colours, render_opts, 1.0);
-                let painter = ui.painter_at(rect);
-                draw_scene(&painter, rect, &assets, time);
-                if row_selected {
-                    painter.rect_stroke(
-                        rect,
-                        egui::Rounding::same(8.0),
-                        egui::Stroke::new(2.0_f32, ACCENT),
-                    );
+                    let response = response.on_hover_text(format!(
+                        "{}\n{}/{} elements · {}",
+                        skin.folder_name,
+                        skin.element_count(),
+                        total_file_count(),
+                        plural_word(skin.file_count, "file", "files")
+                    ));
+                    if response.clicked() {
+                        clicked = Some(index);
+                    }
+                    ui.add_space(6.0);
                 }
-            }
-
-            if response.clicked() && self.selected != Some(index) {
-                self.selected = Some(index);
-                self.reset_picks();
-            }
-            let skin = &self.skins[index];
-            ui.horizontal(|ui| {
-                let name = egui::RichText::new(&skin.display_name).strong();
-                ui.label(if row_selected {
-                    name.color(ACCENT)
-                } else {
-                    name
-                })
-                .on_hover_text(format!(
-                    "{}\n{}",
-                    skin.folder_name,
-                    skin.path.display()
-                ));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    muted_label(
-                        ui,
-                        format!(
-                            "{}/{} elements · {}",
-                            skin.element_count(),
-                            total_file_count(),
-                            plural_word(skin.file_count, "file", "files")
-                        ),
-                    );
-                });
             });
-            ui.add_space(2.0);
-        }
-        if self.skins.is_empty() {
-            muted_label(ui, "No skins found in the Skins folder yet.");
-        }
-
-        ui.add_space(6.0);
-        ui.separator();
-        self.save_section(ui);
-    }
-
-    fn save_section(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Save");
-        if let Some(base) = self.selected_skin() {
-            let base_label = base.folder_name.clone();
-            if let Some(dir) = &self.scanned_dir {
-                let target_name = next_versioned_name(&base_label, dir);
-                muted_label(
-                    ui,
-                    format!(
-                        "Will save as \"{target_name}\" — next free version of \"{base_label}\"."
-                    ),
-                );
-                muted_label(
-                    ui,
-                    format!(
-                        "{} replaced from the pool; the rest is copied from the base skin.",
-                        plural_word(self.overrides.len(), "slot", "slots")
-                    ),
-                );
-                if (self.cursor_resize - 1.0).abs() > 1e-3 {
-                    muted_label(
-                        ui,
-                        format!(
-                            "Cursor resized to {:.0}% — artwork scaled inside the original file resolution.",
-                            self.cursor_resize * 100.0
-                        ),
-                    );
-                }
-                ui.add_space(4.0);
-                if self.is_saving {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new());
-                        muted_label(ui, "Saving skin…");
-                    });
-                } else if ui
-                    .button("💾 Save skin")
-                    .on_hover_text(
-                        "Copy the base skin to a new versioned folder with your picks applied",
-                    )
-                    .clicked()
-                {
-                    self.open_save_dialog();
-                }
-            } else {
-                muted_label(ui, "No Skins folder set.");
-            }
-        } else {
-            muted_label(ui, "Select a base skin above to save a remixed copy.");
-        }
-        if let Some(status) = &self.save_status {
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new(status).small().color(if self.save_ok {
-                egui::Color32::from_rgb(0x7f, 0xa6, 0x86)
-            } else {
-                egui::Color32::from_rgb(0xc2, 0x6b, 0x72)
-            }));
+        if let Some(index) = clicked {
+            self.select_skin(index);
         }
     }
 
-    /// "Failsound" row: hiding renames the selected skin's `failsound`
-    /// audio to `*.bak` in place — the game stops picking it up, nothing is
-    /// deleted and no new skin version is created — while restoring renames
-    /// it back. Hiding needs two clicks (arm, then confirm); restoring one.
+    /// Failsound row: hiding renames the skin's `failsound` audio to `*.bak`
+    /// in place (the game stops playing it, nothing is deleted); restoring
+    /// renames it back. Reversible either way, so neither needs confirming.
     fn failsound_section(
         &mut self,
         ui: &mut egui::Ui,
@@ -3070,124 +3101,88 @@ impl SkinEditorState {
         }
 
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Failsound").strong());
-            if live.is_empty() && hidden.is_empty() {
-                muted_label(ui, "none in this skin");
-            } else {
-                if !live.is_empty() {
-                    muted_label(ui, file_names(live));
-                }
-                if !hidden.is_empty() {
-                    muted_label(ui, format!("hidden: {}", file_names(hidden)));
-                }
-            }
-        });
-        if live.is_empty() && hidden.is_empty() {
-            return;
-        }
-        // Stacked (not side-by-side): the preview side panel is narrow and
-        // the full confirm label needs the width.
-        ui.vertical(|ui| {
-            if !live.is_empty() {
-                let armed = self.failsound_armed_for.as_deref() == Some(base_path);
-                let clicked = if armed {
-                    ui.button("⚠️ Click again to confirm hide")
-                        .on_hover_text(
-                            "Renames the failsound files above to *.bak inside the selected \
-                             skin folder. The game ignores them, nothing is deleted and no \
-                             new skin version is created.",
-                        )
+            ui.label("Fail sound");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !live.is_empty()
+                    && ui
+                        .button("Mute")
+                        .on_hover_text(format!(
+                            "Renames {} to *.bak so osu! stops playing it. Undo with Unmute.",
+                            file_names(live)
+                        ))
                         .clicked()
-                } else {
-                    ui.button("🔇 Hide failsound")
-                        .on_hover_text(
-                            "Renames failsound.mp3/.ogg/.wav to *.bak inside the selected \
-                             skin folder, so the fail sound stops playing. Reversible via \
-                             restore — needs a second click to confirm.",
-                        )
-                        .clicked()
-                };
-                if clicked {
-                    if armed {
-                        self.failsound_armed_for = None;
-                        match hide_failsound_files(live) {
-                            Ok(count) => {
-                                self.set_failsound_status(
-                                    base_path,
-                                    true,
-                                    format!(
-                                        "Hid {} from \"{base_label}\" — \
-                                         restore them here anytime.",
-                                        plural_word(count, "failsound file", "failsound files")
-                                    ),
-                                );
-                                // Renames are mirrored into the skin summary
-                                // below, so no rescan is needed to show them.
-                                self.move_failsound_entries(base_path, true);
-                            }
-                            Err(err) => {
-                                self.set_failsound_status(
-                                    base_path,
-                                    false,
-                                    format!("Hide failed: {err:#}"),
-                                );
-                            }
+                {
+                    match hide_failsound_files(live) {
+                        Ok(count) => {
+                            self.set_failsound_status(
+                                base_path,
+                                true,
+                                format!(
+                                    "Muted — {} renamed in “{base_label}”.",
+                                    plural_word(count, "file", "files")
+                                ),
+                            );
+                            self.move_failsound_entries(base_path, true);
                         }
-                    } else {
-                        self.failsound_armed_for = Some(base_path.to_path_buf());
-                        self.set_failsound_status(
-                            base_path,
-                            false,
-                            format!(
-                                "Click again to confirm hiding the failsound of \"{base_label}\"."
-                            ),
-                        );
+                        Err(err) => {
+                            self.set_failsound_status(
+                                base_path,
+                                false,
+                                format!("Mute failed: {err:#}"),
+                            );
+                        }
                     }
                 }
-            }
-            if !hidden.is_empty()
-                && ui
-                    .button("🔈 Restore failsound")
-                    .on_hover_text(
-                        "Renames hidden *.bak failsound files back, so the game picks \
-                     them up again.",
-                    )
-                    .clicked()
-            {
-                match restore_failsound_files(hidden) {
-                    Ok(count) => {
-                        self.set_failsound_status(
-                            base_path,
-                            true,
-                            format!(
-                                "Restored {} to \"{base_label}\".",
-                                plural_word(count, "failsound file", "failsound files")
-                            ),
-                        );
-                        self.move_failsound_entries(base_path, false);
-                    }
-                    Err(err) => {
-                        self.set_failsound_status(
-                            base_path,
-                            false,
-                            format!("Restore failed: {err:#}"),
-                        );
+                if !hidden.is_empty()
+                    && ui
+                        .button("Unmute")
+                        .on_hover_text(
+                            "Renames the hidden *.bak files back so osu! plays them again",
+                        )
+                        .clicked()
+                {
+                    match restore_failsound_files(hidden) {
+                        Ok(count) => {
+                            self.set_failsound_status(
+                                base_path,
+                                true,
+                                format!(
+                                    "Unmuted — {} restored.",
+                                    plural_word(count, "file", "files")
+                                ),
+                            );
+                            self.move_failsound_entries(base_path, false);
+                        }
+                        Err(err) => {
+                            self.set_failsound_status(
+                                base_path,
+                                false,
+                                format!("Unmute failed: {err:#}"),
+                            );
+                        }
                     }
                 }
-            }
+                let state = if live.is_empty() && hidden.is_empty() {
+                    "none in this skin"
+                } else if live.is_empty() {
+                    "muted"
+                } else {
+                    "plays"
+                };
+                ui.label(ui::faint(state));
+            });
         });
-        // Pinned to the skin the message belongs to: selecting another skin
-        // must not show the previous skin's message.
+        // Pinned to the skin the message belongs to.
         if self.failsound_status_for.as_deref() == Some(base_path)
             && let Some(status) = &self.failsound_status
         {
             ui.label(
                 egui::RichText::new(status)
-                    .small()
+                    .size(12.0)
                     .color(if self.failsound_ok {
-                        egui::Color32::from_rgb(0x7f, 0xa6, 0x86)
+                        ui::SUCCESS
                     } else {
-                        egui::Color32::from_rgb(0xc2, 0x6b, 0x72)
+                        ui::DANGER
                     }),
             );
         }
@@ -3199,75 +3194,66 @@ impl SkinEditorState {
         self.failsound_status_for = Some(base_path.to_path_buf());
     }
 
-    /// "Rename skin" row: renames the selected skin's folder and rewrites its
-    /// skin.ini `Name:` to match — stable picks the skin up under the new
-    /// folder name, lazer shows the new `Name:`. One deliberate click (the
-    /// field is prefilled, so an accidental click renames to the same name
-    /// and changes nothing).
+    /// Rename row: renames the skin folder and rewrites skin.ini `Name:` to
+    /// match — stable shows the folder name, lazer shows `Name:`.
     fn rename_section(&mut self, ui: &mut egui::Ui, base_label: &str, base_path: &Path) {
-        ui.label(egui::RichText::new("Rename skin").strong());
         // Refill the buffer whenever a different skin is selected; after a
-        // successful rename the buffer is re-pinned to the new folder below,
-        // so the field shows the new name while the rescan is in flight.
+        // successful rename the buffer is re-pinned to the new folder below.
         if self.rename_edit_for.as_deref() != Some(base_path) {
             self.rename_edit = base_label.to_owned();
             self.rename_edit_for = Some(base_path.to_path_buf());
         }
-        ui.add(
-            egui::TextEdit::singleline(&mut self.rename_edit)
-                .hint_text("Skin name")
-                .desired_width(f32::INFINITY),
-        );
-        let changed = self.rename_edit.trim() != base_label;
-        if changed
-            && ui
-                .add_enabled(!self.scan_in_flight, egui::Button::new("✏️ Rename skin"))
-                .on_hover_text(
-                    "Renames the skin folder and the Name line in skin.ini, so both the \
-                     game (folder name) and lazer (skin.ini Name) show the new name. The \
-                     skin stays selected after the rescan.",
-                )
+        ui.label("Name");
+        let mut submit = false;
+        ui.horizontal(|ui| {
+            let changed =
+                self.rename_edit.trim() != base_label && !self.rename_edit.trim().is_empty();
+            let button_width = 74.0;
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut self.rename_edit)
+                    .hint_text("Skin name")
+                    .desired_width((ui.available_width() - button_width - 8.0).max(60.0)),
+            );
+            let entered =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if ui
+                .add_enabled(changed && !self.scan_in_flight, egui::Button::new("Rename"))
+                .on_hover_text("Renames the skin folder and the Name in skin.ini")
                 .clicked()
-        {
+                || (entered && changed && !self.scan_in_flight)
+            {
+                submit = true;
+            }
+        });
+        if submit {
             match rename_skin(base_path, &self.rename_edit) {
                 Ok(new_path) => {
                     let new_name = new_path
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    // Paths in the armed failsound confirmation are stale now.
-                    self.failsound_armed_for = None;
                     // Rescan picks up the new folder and re-selects it.
                     self.force_rescan = true;
                     self.pending_select_folder = Some(new_name.clone());
                     self.rename_edit = new_name.clone();
                     self.rename_edit_for = Some(new_path.clone());
-                    self.set_rename_status(
-                        &new_path,
-                        true,
-                        format!(
-                            "Renamed \"{base_label}\" to \"{new_name}\" — folder and skin.ini \
-                             Name both updated."
-                        ),
-                    );
+                    self.set_rename_status(&new_path, true, format!("Renamed to “{new_name}”."));
                 }
                 Err(err) => {
                     self.set_rename_status(base_path, false, format!("Rename failed: {err:#}"));
                 }
             }
         }
-        // Pinned to the skin the message belongs to (after a rename the pin
-        // follows the new path, so the message survives the rescan).
         if self.rename_status_for.as_deref() == Some(base_path)
             && let Some(status) = &self.rename_status
         {
             ui.label(
                 egui::RichText::new(status)
-                    .small()
+                    .size(12.0)
                     .color(if self.rename_ok {
-                        egui::Color32::from_rgb(0x7f, 0xa6, 0x86)
+                        ui::SUCCESS
                     } else {
-                        egui::Color32::from_rgb(0xc2, 0x6b, 0x72)
+                        ui::DANGER
                     }),
             );
         }
@@ -3279,70 +3265,24 @@ impl SkinEditorState {
         self.rename_status_for = Some(base_path.to_path_buf());
     }
 
-    /// "Delete skin" row: removes the selected skin's folder from disk for
-    /// good — no copy is kept and the game loses the skin too, unlike
-    /// saving a remixed version. Two clicks (arm, then confirm), armed per
-    /// skin like the failsound hide.
+    /// Delete row: opens a confirmation dialog — deleting removes the skin
+    /// folder from disk for good.
     fn delete_section(&mut self, ui: &mut egui::Ui, base_label: &str, base_path: &Path) {
-        ui.label(egui::RichText::new("Delete skin").strong());
-        // Stacked (not side-by-side): the preview side panel is narrow and
-        // the full confirm label needs the width.
-        ui.vertical(|ui| {
-            let armed = self.delete_armed_for.as_deref() == Some(base_path);
-            let clicked = if armed {
-                ui.add_enabled(
-                    !self.scan_in_flight,
-                    egui::Button::new("⚠️ Click again to confirm delete"),
-                )
-                .on_hover_text(format!(
-                    "Deletes the \"{base_label}\" folder and every file in it from the \
-                     Skins directory. This cannot be undone."
-                ))
-                .clicked()
-            } else {
-                ui.add_enabled(!self.scan_in_flight, egui::Button::new("🗑️ Delete skin"))
-                    .on_hover_text(
-                        "Permanently deletes this skin's folder and every file in it. \
-                         The skin disappears from the game and this editor — nothing is \
-                         kept. Needs a second click to confirm.",
-                    )
-                    .clicked()
-            };
-            if clicked {
-                if armed {
-                    self.delete_armed_for = None;
-                    match delete_skin(base_path) {
-                        Ok(()) => {
-                            // The folder is gone; the rescan refreshes the
-                            // list — selection falls back to a neighbouring
-                            // skin and picks pointing at the deleted files
-                            // are dropped by the rescan's retain checks.
-                            self.force_rescan = true;
-                            self.delete_ok = true;
-                            self.delete_status = Some(format!(
-                                "Deleted \"{base_label}\" — the skin folder was removed \
-                                 from disk."
-                            ));
-                        }
-                        Err(err) => {
-                            self.delete_ok = false;
-                            self.delete_status = Some(format!("Delete failed: {err:#}"));
-                        }
-                    }
-                } else {
-                    self.delete_armed_for = Some(base_path.to_path_buf());
-                }
-            }
-        });
+        if ui
+            .add_enabled(!self.scan_in_flight, ui::danger_outline("Delete skin…"))
+            .on_hover_text("Permanently deletes this skin's folder (asks first)")
+            .clicked()
+        {
+            self.delete_dialog = Some((base_label.to_owned(), base_path.to_path_buf()));
+        }
         if let Some(status) = &self.delete_status {
-            ui.add_space(2.0);
             ui.label(
                 egui::RichText::new(status)
-                    .small()
+                    .size(12.0)
                     .color(if self.delete_ok {
-                        egui::Color32::from_rgb(0x7f, 0xa6, 0x86)
+                        ui::SUCCESS
                     } else {
-                        egui::Color32::from_rgb(0xc2, 0x6b, 0x72)
+                        ui::DANGER
                     }),
             );
         }
@@ -3500,53 +3440,15 @@ impl SkinEditorState {
         self.cursor_resize = 1.0;
     }
 
-    /// "Cursor size" block: one scale for the whole cursor — the cursor,
-    /// trail and middle assets are resized together. The art is scaled
-    /// inside each file's original canvas resolution (see
-    /// `scale_within_canvas`), which is what changes the cursor's in-game
-    /// size; applied on save.
+    /// Cursor size: one scale for the whole cursor — cursor, trail and
+    /// middle are resized together, inside each file's original canvas
+    /// (see `scale_within_canvas`). Applied on save.
     fn cursor_size_section(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("Cursor size").strong());
-        ui.vertical(|ui| {
-            // Stacked (not side-by-side): the side panel is narrow.
-            ui.spacing_mut().slider_width = ui.available_width().min(240.0);
-            let mut scale = self.cursor_resize;
-            let slider = ui.add(
-                egui::Slider::new(&mut scale, 0.25..=3.0)
-                    .custom_formatter(|value, _| format!("{:.0}%", value * 100.0))
-                    .step_by(f64::from(RESIZE_STEP)),
-            );
-            if slider.changed() {
-                // Exactly 100% means "no resize" — keep the field at the
-                // default so the save notes stay honest.
-                let on_default = (scale - 1.0).abs() < 0.005;
-                // Detent on the 100 % default: a pointer drag landing on the
-                // neighbouring 5 % stops (0.95/1.05) or anywhere between
-                // snaps to exactly 100 %, so dropping the handle near the
-                // middle never leaves a tiny accidental resize applied.
-                // Keyboard steps stay exact so 95 %/105 % stay reachable.
-                let dragged_to_default =
-                    slider.dragged() && (scale - 1.0).abs() < RESIZE_STEP * 1.5;
-                self.cursor_resize = if on_default || dragged_to_default {
-                    1.0
-                } else {
-                    scale
-                };
-            }
-            slider.on_hover_text(
-                "Scales the whole cursor — cursor, trail and middle — inside the files without \
-                 changing their pixel resolution; the game sizes elements by resolution, so \
-                 this is what changes how big the cursor looks in game. Applied when the skin \
-                 is saved.",
-            );
+        ui.horizontal(|ui| {
+            ui.label("Cursor size");
             if self.cursor_resize != 1.0 {
-                ui.horizontal(|ui| {
-                    muted_label(
-                        ui,
-                        format!("{:.0}% — applied on save", self.cursor_resize * 100.0),
-                    );
-                    if ui
-                        .small_button("↺")
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui::link(ui, "Reset")
                         .on_hover_text("Back to the artwork's original size")
                         .clicked()
                     {
@@ -3555,40 +3457,53 @@ impl SkinEditorState {
                 });
             }
         });
-        ui.add_space(4.0);
+        ui.spacing_mut().slider_width = (ui.available_width() - 64.0).max(80.0);
+        let mut scale = self.cursor_resize;
+        let slider = ui.add(
+            egui::Slider::new(&mut scale, 0.25..=3.0)
+                .custom_formatter(|value, _| format!("{:.0}%", value * 100.0))
+                .step_by(f64::from(RESIZE_STEP)),
+        );
+        if slider.changed() {
+            let on_default = (scale - 1.0).abs() < 0.005;
+            // Detent on 100 %: a drag landing next to it snaps to exactly
+            // 100 % so no tiny accidental resize is applied. Keyboard steps
+            // stay exact so 95 %/105 % remain reachable.
+            let dragged_to_default = slider.dragged() && (scale - 1.0).abs() < RESIZE_STEP * 1.5;
+            self.cursor_resize = if on_default || dragged_to_default {
+                1.0
+            } else {
+                scale
+            };
+        }
+        slider.on_hover_text(
+            "Scales the whole cursor inside its files without changing their resolution — \
+             which is what changes its size in game. Applied when you save.",
+        );
     }
 
-    /// "Import own assets" block: pick files or a folder; everything is
-    /// filed into the matching element slots by file name and becomes the
-    /// active pick. The last import's status shows underneath.
+    /// Import own images: each file goes into the element slot its name
+    /// matches and becomes the active pick.
     fn import_section(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("Import own assets").strong());
-        ui.vertical(|ui| {
-            // Stacked (not side-by-side): the side panel is narrow.
+        ui.label("Your own images");
+        ui.horizontal(|ui| {
             if ui
-                .button("📥 Import files…")
+                .button("Import files…")
                 .on_hover_text(
-                    "Pick one or more images; each is filed into the element slot its file \
-                     name matches (cursor.png → Cursor, default-3.png → circle numbers, \
-                     hitcircleoverlay@2x.png → hit circle overlay) and becomes the active \
-                     pick for the preview and the next save.",
+                    "Each image goes into the element its file name matches (cursor.png → Cursor, \
+                     default-3.png → numbers, hitcircleoverlay@2x.png → hit circle overlay) and \
+                     becomes the active pick.",
                 )
                 .clicked()
-            {
-                // Blocking native dialog — modal, so the UI behind it is idle.
-                if let Some(files) = rfd::FileDialog::new()
+                && let Some(files) = rfd::FileDialog::new()
                     .add_filter("Images", IMPORT_IMAGE_EXTS)
                     .pick_files()
-                {
-                    self.import_files(files);
-                }
+            {
+                self.import_files(files);
             }
             if ui
-                .button("📂 Import folder…")
-                .on_hover_text(
-                    "Import every png/jpg image in a folder (subfolders included); each is \
-                     filed into the element slot its file name matches.",
-                )
+                .button("Import folder…")
+                .on_hover_text("Imports every png/jpg in a folder, subfolders included")
                 .clicked()
                 && let Some(folder) = rfd::FileDialog::new().pick_folder()
             {
@@ -3596,162 +3511,152 @@ impl SkinEditorState {
             }
         });
         if let Some(status) = &self.import_status {
-            ui.label(
-                egui::RichText::new(status)
-                    .small()
-                    .color(if self.import_ok {
-                        egui::Color32::from_rgb(0x7f, 0xa6, 0x86)
-                    } else {
-                        egui::Color32::from_rgb(0xc2, 0x6b, 0x72)
-                    }),
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(status)
+                        .size(12.0)
+                        .color(if self.import_ok {
+                            ui::SUCCESS
+                        } else {
+                            ui::DANGER
+                        }),
+                )
+                .wrap(true),
             );
         }
-        ui.add_space(4.0);
     }
 
-    // ── Center panel ──
-
-    /// The Save skin / Reset picks buttons, drawn in the tab header so they
-    /// stay visible while the pane scrolls.
+    /// Save / reset, in the page header so they stay visible while the
+    /// element list scrolls. Laid out right to left.
     pub fn header_actions(&mut self, ui: &mut egui::Ui) {
-        let save_enabled = self.selected_skin().is_some() && !self.is_saving;
-        if ui
-            .add_enabled(save_enabled, egui::Button::new("💾 Save skin"))
-            .on_hover_text("Opens the save dialog — the original skin is never modified")
+        let changes = self.change_count();
+        if self.is_saving {
+            ui.label(ui::muted("Saving…"));
+            ui.add(egui::Spinner::new().size(14.0));
+        } else if ui
+            .add_enabled(
+                self.selected_skin().is_some(),
+                ui::primary("Save as new skin…"),
+            )
+            .on_hover_text("Saves a copy with your changes — the original skin is never modified")
             .clicked()
         {
             self.open_save_dialog();
         }
         if ui
             .add_enabled(
-                !self.overrides.is_empty() || self.cursor_resize != 1.0,
-                egui::Button::new("↺ Reset picks"),
+                changes > 0,
+                egui::Button::new(format!("{} Reset changes", ui::icon::UNDO)),
             )
-            .on_hover_text(
-                "Drop every pooled pick, reset the cursor size and show the base skin again",
-            )
+            .on_hover_text("Drop every pick and the cursor size, back to the base skin")
             .clicked()
         {
             self.reset_picks();
         }
+        if changes > 0 {
+            ui.label(
+                egui::RichText::new(plural_word(changes, "unsaved change", "unsaved changes"))
+                    .color(ui::WARNING),
+            );
+        }
     }
 
-    pub fn center_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        self.poll(ctx);
-        let content_width = ui.available_width().max(1.0);
+    fn center(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
             .id_source("skin_editor_pane")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let card_item_spacing = ui.spacing().item_spacing;
-                let card_gap = 8.0;
-                ui.spacing_mut().item_spacing.y = 0.0;
-                set_width(ui, content_width);
-
+                ui.set_width(ui.available_width());
                 if self.skins.is_empty() {
-                    if self.scan_in_flight {
-                        section_frame(ctx.style().as_ref()).show(ui, |ui| {
-                            ui.spacing_mut().item_spacing = card_item_spacing;
-                            set_width(ui, ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.add(egui::Spinner::new());
-                                muted_label(ui, "Scanning skins…");
+                    ui::card(ui, |ui| {
+                        if self.scan_in_flight {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(30.0);
+                                ui.add(egui::Spinner::new().size(22.0));
+                                ui.label(ui::muted("Reading your skins…"));
+                                ui.add_space(30.0);
                             });
-                        });
-                        return;
-                    }
-                    section_frame(ctx.style().as_ref()).show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = card_item_spacing;
-                        set_width(ui, ui.available_width());
-                        ui.heading("No skins found");
-                        muted_label(
-                            ui,
-                            "Point the Songs folder at your osu! install (Library tab) so the \
-                             Skins folder can be scanned.",
-                        );
+                        } else {
+                            ui::empty_state(
+                                ui,
+                                ui::icon::SKINS,
+                                "No skins found",
+                                "Install skins into osu!'s Skins folder, then rescan.",
+                                None,
+                            );
+                        }
                     });
                     return;
                 }
-
-                self.preview_card(ui, card_item_spacing);
-                ui.add_space(card_gap);
-
-                for group in active_groups() {
-                    egui::CollapsingHeader::new(
-                        egui::RichText::new(format!("🎨 {}", group.label)).strong(),
+                if let Some(status) = self.save_status.clone()
+                    && ui::notice(
+                        ui,
+                        if self.save_ok {
+                            ui::NoticeKind::Success
+                        } else {
+                            ui::NoticeKind::Error
+                        },
+                        &status,
+                        true,
                     )
-                    .default_open(group.default_open)
-                    .show(ui, |ui| {
-                        set_width(ui, ui.available_width());
-                        if is_cursor_group(group) {
-                            self.cursor_set_row(ui);
-                        }
-                        for slot in group.slots {
-                            self.slot_row(ui, slot);
-                        }
+                {
+                    self.save_status = None;
+                }
+                if self.save_status.is_some() {
+                    ui.add_space(ui::GAP);
+                }
+
+                self.preview_card(ui);
+                ui.add_space(ui::GAP);
+
+                ui.label(egui::RichText::new("Elements").size(16.0).strong());
+                ui::hint(
+                    ui,
+                    "The outlined tile is what the preview uses. Click any tile to use that \
+                     element from another skin.",
+                );
+                ui.add_space(4.0);
+                for group in active_groups() {
+                    ui::card_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::CollapsingHeader::new(egui::RichText::new(group.label).strong())
+                            .id_source(("skin_group", group.label))
+                            .default_open(group.default_open)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                if is_cursor_group(group) {
+                                    self.cursor_set_row(ui);
+                                }
+                                for slot in group.slots {
+                                    self.slot_row(ui, slot);
+                                }
+                            });
                     });
-                    ui.add_space(card_gap);
+                    ui.add_space(8.0);
                 }
             });
     }
 
-    fn preview_card(&mut self, ui: &mut egui::Ui, card_item_spacing: egui::Vec2) {
-        let style = ui.ctx().style().clone();
-        section_frame(&style).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = card_item_spacing;
-            set_width(ui, ui.available_width());
-            ui.horizontal(|ui| {
-                ui.heading("Gameplay preview");
-                muted_label(
-                    ui,
-                    "A live mock of the playfield — it updates as you switch skins or pick pooled elements.",
-                );
-            });
-            ui.horizontal(|ui| {
-                if let Some(skin) = self.selected_skin() {
-                    muted_label(ui, format!("Base skin: {}", skin.display_name));
-                }
-                let imported_count: usize = self.imported.values().map(Vec::len).sum();
-                muted_label(ui, if imported_count > 0 {
-                    format!(
-                        "{} across {} · {} imported",
-                        plural_word(
-                            self.pool.values().map(Vec::len).sum::<usize>(),
-                            "pooled asset",
-                            "pooled assets"
-                        ),
-                        plural_word(self.skins.len(), "skin", "skins"),
-                        imported_count
-                    )
-                } else {
-                    format!(
-                        "{} across {}",
-                        plural_word(
-                            self.pool.values().map(Vec::len).sum::<usize>(),
-                            "pooled asset",
-                            "pooled assets"
-                        ),
-                        plural_word(self.skins.len(), "skin", "skins")
-                    )
-                });
-            });
-
+    fn preview_card(&mut self, ui: &mut egui::Ui) {
+        ui::card(ui, |ui| {
             let avail_w = ui.available_width().max(120.0);
-            let avail_h = (ui.available_height() * 0.55).max(230.0);
-            // Room for the extras side panel (failsound hide/restore) when
-            // the card is wide enough; otherwise the panel stacks below.
-            const SIDE_W: f32 = 244.0;
-            let gap = ui.spacing().item_spacing.x;
+            const SIDE_W: f32 = 260.0;
+            let gap = 16.0;
             let wide = avail_w - gap - SIDE_W > 360.0;
-            let scene_budget_w = if wide { avail_w - gap - SIDE_W } else { avail_w };
-            let mut height = scene_budget_w * 9.0 / 16.0;
-            let mut width = scene_budget_w;
-            if height > avail_h {
-                height = avail_h;
+            let scene_w = if wide {
+                avail_w - gap - SIDE_W
+            } else {
+                avail_w
+            };
+            let mut width = scene_w;
+            let mut height = scene_w * 9.0 / 16.0;
+            let max_h = 420.0;
+            if height > max_h {
+                height = max_h;
                 width = height * 16.0 / 9.0;
             }
             // Owned up front: drawing the scene and the side panel both need
-            // `&mut self`, so nothing here may hold a borrow of it.
+            // `&mut self`.
             let scene_state = {
                 let elements = self.preview_elements();
                 let combo_colours = self
@@ -3762,11 +3667,11 @@ impl SkinEditorState {
                     .selected_skin()
                     .map(|skin| skin.render_opts)
                     .unwrap_or_default();
-                let cursor_scale = self.cursor_resize;
-                (elements, combo_colours, render_opts, cursor_scale)
+                (elements, combo_colours, render_opts, self.cursor_resize)
             };
-            let failsound = self.selected_skin().map(|skin| {
+            let skin_info = self.selected_skin().map(|skin| {
                 (
+                    skin.display_name.clone(),
                     skin.folder_name.clone(),
                     skin.path.clone(),
                     skin.failsound.clone(),
@@ -3787,35 +3692,52 @@ impl SkinEditorState {
                 let time = ui.input(|input| input.time);
                 let painter = ui.painter_at(scene_rect);
                 draw_scene(&painter, scene_rect, &assets, time);
+                painter.rect_stroke(
+                    scene_rect,
+                    ui::RADIUS,
+                    egui::Stroke::new(1.0_f32, ui::BORDER),
+                );
+            };
+            let side = |state: &mut Self, ui: &mut egui::Ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                if let Some((display, _, _, _, _)) = &skin_info {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(display).size(16.0).strong())
+                            .wrap(true),
+                    );
+                }
+                let pooled: usize = state.pool.values().map(Vec::len).sum();
+                ui.label(ui::faint(format!(
+                    "{} to pick from across {}",
+                    plural_word(pooled, "element", "elements"),
+                    plural_word(state.skins.len(), "skin", "skins")
+                )));
+                ui.add_space(4.0);
+                ui::overline(ui, "Remix");
+                state.cursor_size_section(ui);
+                state.import_section(ui);
+                if let Some((_, folder, path, live, hidden)) = &skin_info {
+                    ui.add_space(6.0);
+                    ui::overline(ui, "This skin");
+                    ui.label(ui::faint(
+                        "Changes here apply to the installed skin right away.",
+                    ));
+                    state.rename_section(ui, folder, path);
+                    state.failsound_section(ui, folder, path, live, hidden);
+                    state.delete_section(ui, folder, path);
+                }
             };
             if wide {
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
                     draw_scene_rect(self, ui);
-                    ui.vertical(|ui| {
-                        set_width(ui, ui.available_width().max(1.0));
-                        ui.heading("Skin extras");
-                        self.cursor_size_section(ui);
-                        self.import_section(ui);
-                        match &failsound {
-                            Some((label, path, live, hidden)) => {
-                                self.rename_section(ui, label, path);
-                                self.failsound_section(ui, label, path, live, hidden);
-                                self.delete_section(ui, label, path);
-                            }
-                            None => muted_label(ui, "Select a base skin in the sidebar."),
-                        }
-                    });
+                    ui.vertical(|ui| side(self, ui));
                 });
             } else {
                 draw_scene_rect(self, ui);
-                ui.add_space(4.0);
-                self.cursor_size_section(ui);
-                self.import_section(ui);
-                if let Some((label, path, live, hidden)) = &failsound {
-                    self.rename_section(ui, label, path);
-                    self.failsound_section(ui, label, path, live, hidden);
-                    self.delete_section(ui, label, path);
-                }
+                ui.add_space(8.0);
+                side(self, ui);
             }
             // Approach circle + cursor are animated.
             ui.ctx().request_repaint_after(Duration::from_millis(33));
@@ -3832,7 +3754,7 @@ impl SkinEditorState {
         ui.separator();
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Whole cursor").strong());
-            muted_label(ui, "cursor + trail + middle from one skin, as one set");
+            ui::hint(ui, "cursor + trail + middle from one skin, as one set");
         });
         ui.horizontal(|ui| {
             let sets = self.cursor_sets.clone();
@@ -3905,7 +3827,7 @@ impl SkinEditorState {
                 }
             });
             if sets.is_empty() {
-                muted_label(ui, "no skin ships cursor assets");
+                ui::hint(ui, "no skin ships cursor assets");
             }
         });
         ui.add_space(4.0);
@@ -3983,9 +3905,9 @@ impl SkinEditorState {
                     _ => "",
                 });
             if slot.files.len() == 1 {
-                muted_label(ui, slot.files[0]);
+                ui::hint(ui, slot.files[0]);
             } else {
-                muted_label(
+                ui::hint(
                     ui,
                     format!(
                         "{} as one set",
@@ -3994,7 +3916,7 @@ impl SkinEditorState {
                 );
             }
             if let Some(entry) = &override_entry {
-                muted_label(
+                ui::hint(
                     ui,
                     if entry.is_removal() {
                         "← none — removed on save".to_owned()
@@ -4050,7 +3972,7 @@ impl SkinEditorState {
                 _ => "No asset for this element yet".to_owned(),
             });
 
-            muted_label(ui, "Pool:");
+            ui::hint(ui, "Pool:");
 
             let entries = pool.len() + usize::from(CURSOR_SLOT_KEYS.contains(&slot.key));
             // Wrapping tile grid, not a scroller: tiles flow left-to-right
@@ -4205,7 +4127,7 @@ impl SkinEditorState {
                 }
             });
             if entries == 0 {
-                muted_label(ui, "no skin ships this element");
+                ui::hint(ui, "no skin ships this element");
             }
         });
         ui.add_space(4.0);
@@ -4239,21 +4161,7 @@ impl PoolEntry {
     }
 }
 
-const ACCENT: egui::Color32 = egui::Color32::from_rgb(0xd8, 0x9a, 0xb0);
-
-fn set_width(ui: &mut egui::Ui, width: f32) {
-    let width = width.max(1.0);
-    ui.set_width(width);
-    ui.set_min_width(width);
-    ui.set_max_width(width);
-}
-
-fn scan_status(ui: &mut egui::Ui, prefix: &str, value: &str) {
-    let text = format!("{prefix}: {value}");
-    let width = ui.available_width().max(1.0);
-    ui.add_sized([width, 18.0], egui::Label::new(text.clone()).truncate(true))
-        .on_hover_text(text);
-}
+const ACCENT: egui::Color32 = ui::ACCENT;
 
 // ── Mock gameplay scene ──────────────────────────────────────────────────────
 

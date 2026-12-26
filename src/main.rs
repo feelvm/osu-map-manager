@@ -11,6 +11,7 @@ mod osu_oauth;
 mod query;
 mod shrink;
 mod skin_editor;
+mod ui;
 mod updates;
 
 use anyhow::Result;

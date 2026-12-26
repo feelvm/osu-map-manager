@@ -34,6 +34,40 @@ impl RangeFilter {
         }
     }
 
+    /// Narrowed below the full `bounds`? Only a narrowed range constrains
+    /// anything — the UI enables a range exactly while it is narrowed, so a
+    /// full-width range never silently hides maps with unknown values.
+    pub fn is_narrowed(&self, bounds: (f32, f32)) -> bool {
+        self.min > bounds.0 || self.max < bounds.1
+    }
+
+    /// Keeps `enabled` in step with the handles: on while narrowed, off at
+    /// the full range.
+    pub fn sync_enabled(&mut self, bounds: (f32, f32)) {
+        self.enabled = self.is_narrowed(bounds);
+    }
+
+    /// Repairs ranges that cannot be edited sensibly: a disabled range
+    /// always spans the full `bounds` (older saves and `Default` store a
+    /// disabled 0–0, which made the minimum snap back to 0), and an enabled
+    /// one is clamped into `bounds` with `min <= max`.
+    pub fn normalize(&mut self, bounds: (f32, f32)) {
+        if !self.enabled || !self.min.is_finite() || !self.max.is_finite() {
+            self.reset(bounds);
+            return;
+        }
+        self.min = self.min.clamp(bounds.0, bounds.1);
+        self.max = self.max.clamp(self.min, bounds.1);
+        self.sync_enabled(bounds);
+    }
+
+    /// Back to "any value".
+    pub fn reset(&mut self, bounds: (f32, f32)) {
+        self.min = bounds.0;
+        self.max = bounds.1;
+        self.enabled = false;
+    }
+
     pub fn matches(&self, value: Option<f32>) -> bool {
         if !self.enabled {
             return true;
@@ -80,18 +114,6 @@ pub enum ModeFilter {
 }
 
 impl ModeFilter {
-    pub const ALL: [Self; 5] = [Self::Any, Self::Osu, Self::Taiko, Self::Catch, Self::Mania];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Osu => "osu! (standard)",
-            Self::Any => "Any mode",
-            Self::Taiko => "taiko",
-            Self::Catch => "catch",
-            Self::Mania => "mania",
-        }
-    }
-
     pub fn token(self) -> Option<&'static str> {
         match self {
             Self::Osu => Some("osu"),
@@ -119,6 +141,10 @@ impl ModeFilter {
 /// invalid.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct BeatmapFilters {
+    /// Quick search: every whitespace-separated word must appear in the
+    /// artist, title, source, mapper, difficulty name or tags.
+    #[serde(default)]
+    pub text: String,
     pub artist: String,
     pub title: String,
     pub mapper: String,
@@ -136,8 +162,11 @@ pub struct BeatmapFilters {
 }
 
 impl BeatmapFilters {
+    /// Every range starts disabled: an enabled filter hides maps whose value
+    /// is unknown (e.g. a failed star calculation), and a default that hides
+    /// maps without showing as an active filter reads as "maps went missing".
     pub fn with_full_ranges() -> Self {
-        let mut filters = Self {
+        Self {
             stars: RangeFilter::new(STARS_RANGE.0, STARS_RANGE.1),
             ar: RangeFilter::new(AR_RANGE.0, AR_RANGE.1),
             cs: RangeFilter::new(CS_RANGE.0, CS_RANGE.1),
@@ -145,14 +174,36 @@ impl BeatmapFilters {
             hp: RangeFilter::new(HP_RANGE.0, HP_RANGE.1),
             bpm: RangeFilter::new(BPM_RANGE.0, BPM_RANGE.1),
             ..Self::default()
-        };
-        // Stars, AR and CS are on by default at full range. Note an enabled
-        // filter still hides maps whose value is unknown (e.g. a failed star
-        // calculation).
-        filters.stars.enabled = true;
-        filters.ar.enabled = true;
-        filters.cs.enabled = true;
-        filters
+        }
+    }
+
+    /// Normalizes every range (see [`RangeFilter::normalize`]).
+    pub fn normalize_ranges(&mut self) {
+        self.stars.normalize(STARS_RANGE);
+        self.ar.normalize(AR_RANGE);
+        self.cs.normalize(CS_RANGE);
+        self.od.normalize(OD_RANGE);
+        self.hp.normalize(HP_RANGE);
+        self.bpm.normalize(BPM_RANGE);
+    }
+
+    /// Any filter that actually narrows the library?
+    pub fn is_active(&self) -> bool {
+        !self.text.trim().is_empty()
+            || !self.artist.trim().is_empty()
+            || !self.title.trim().is_empty()
+            || !self.mapper.trim().is_empty()
+            || !self.difficulty.trim().is_empty()
+            || !self.tag.trim().is_empty()
+            || parse_bound(&self.length_min).is_some()
+            || parse_bound(&self.length_max).is_some()
+            || self.stars.enabled
+            || self.ar.enabled
+            || self.cs.enabled
+            || self.od.enabled
+            || self.hp.enabled
+            || self.bpm.enabled
+            || self.mode != ModeFilter::Any
     }
 
     pub fn matches_local(&self, map: &LocalBeatmap) -> bool {
@@ -163,6 +214,11 @@ impl BeatmapFilters {
     /// allocations total instead of 5 per map.
     pub fn lowered_text(&self) -> LoweredTextQueries {
         LoweredTextQueries {
+            words: self
+                .text
+                .split_whitespace()
+                .map(str::to_lowercase)
+                .collect(),
             artist: lowered_needle(&self.artist),
             title: lowered_needle(&self.title),
             mapper: lowered_needle(&self.mapper),
@@ -172,7 +228,14 @@ impl BeatmapFilters {
     }
 
     pub fn matches_local_lowered(&self, map: &LocalBeatmap, text: &LoweredTextQueries) -> bool {
-        contains_lowered(&map.artist, &text.artist)
+        text.words.iter().all(|word| {
+            contains_lowered(&map.artist, word)
+                || contains_lowered(&map.title, word)
+                || contains_lowered(&map.source, word)
+                || contains_lowered(&map.creator, word)
+                || contains_lowered(&map.version, word)
+                || contains_lowered(&map.tags, word)
+        }) && contains_lowered(&map.artist, &text.artist)
             && contains_lowered(&map.title, &text.title)
             && contains_lowered(&map.creator, &text.mapper)
             && contains_lowered(&map.version, &text.difficulty)
@@ -191,6 +254,7 @@ impl BeatmapFilters {
         // Reset to defaults (any mode), not to a specific mode: Clear means
         // "start over", matching the initial filter state.
         let fresh = Self::with_full_ranges();
+        self.text.clear();
         self.artist.clear();
         self.title.clear();
         self.mapper.clear();
@@ -207,16 +271,10 @@ impl BeatmapFilters {
         self.mode = fresh.mode;
     }
 
-    /// True when the length boxes are empty or parse as numbers.
-    pub fn length_valid(&self) -> bool {
-        let min_ok = self.length_min.trim().is_empty() || parse_bound(&self.length_min).is_some();
-        let max_ok = self.length_max.trim().is_empty() || parse_bound(&self.length_max).is_some();
-        min_ok && max_ok
-    }
-
     /// osu!web-style text for the active filters, shown read-only in the UI.
     pub fn to_osu_search(&self) -> String {
         let mut tokens = Vec::new();
+        tokens.extend(self.text.split_whitespace().map(quote_if_needed));
         push_text_token(&mut tokens, "artist", &self.artist);
         push_text_token(&mut tokens, "title", &self.title);
         push_text_token(&mut tokens, "creator", &self.mapper);
@@ -244,6 +302,8 @@ impl BeatmapFilters {
 /// Pre-lowered text needles for one refresh pass (see `lowered_text`).
 #[derive(Debug, Clone, Default)]
 pub struct LoweredTextQueries {
+    /// Quick-search words, each matched against every text field.
+    pub words: Vec<String>,
     pub artist: String,
     pub title: String,
     pub mapper: String,
@@ -276,13 +336,18 @@ fn contains_lowered(haystack: &str, needle_lower: &str) -> bool {
 fn ascii_contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
     let haystack = haystack.as_bytes();
     let needle = needle_lower.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
     if needle.len() > haystack.len() {
         return false;
     }
     let fold = |byte: u8| byte.to_ascii_lowercase();
     let first = fold(needle[0]);
+    // A match can only start where the whole needle still fits.
+    let last_start = haystack.len() - needle.len();
     let mut start = 0;
-    while let Some(offset) = haystack[start..]
+    while let Some(offset) = haystack[start..=last_start]
         .iter()
         .position(|&byte| fold(byte) == first)
     {
@@ -355,12 +420,13 @@ mod tests {
     }
 
     #[test]
-    fn default_filters_match_std_maps_with_known_values() {
+    fn default_filters_match_every_map() {
         let query = filters();
-        assert!(query.stars.enabled);
-        assert!(query.ar.enabled);
-        assert!(query.cs.enabled);
+        assert!(!query.stars.enabled);
+        assert!(!query.ar.enabled);
+        assert!(!query.cs.enabled);
         assert!(!query.od.enabled);
+        assert!(!query.is_active());
         // "Any mode" is the default so non-std players see their whole library.
         assert_eq!(query.mode, ModeFilter::Any);
 
@@ -374,14 +440,24 @@ mod tests {
         };
         assert!(query.matches_local(&map));
 
-        // Unknown values never match an enabled filter.
+        // Nothing is narrowed by default, so unknown values still show.
         let unknown_stars = LocalBeatmap {
             mode: None,
             ar: Some(9.0),
             cs: Some(4.0),
             ..Default::default()
         };
-        assert!(!query.matches_local(&unknown_stars));
+        assert!(query.matches_local(&unknown_stars));
+
+        // An enabled (narrowed) range hides unknown values again.
+        let mut narrowed = filters();
+        narrowed.stars.min = 1.0;
+        narrowed.stars.sync_enabled(STARS_RANGE);
+        assert!(narrowed.stars.enabled);
+        assert!(narrowed.is_active());
+        assert!(!narrowed.matches_local(&unknown_stars));
+        narrowed.stars.reset(STARS_RANGE);
+        assert!(!narrowed.stars.enabled);
 
         let taiko = LocalBeatmap {
             mode: Some(1),
@@ -427,6 +503,57 @@ mod tests {
         // Missing values never match an enabled numeric filter.
         let unknown = LocalBeatmap::default();
         assert!(!query.matches_local(&unknown));
+    }
+
+    #[test]
+    fn normalize_widens_disabled_zero_ranges() {
+        // `Default` (and older auto-add saves) store a disabled 0–0 range.
+        let mut filters = BeatmapFilters::default();
+        filters.normalize_ranges();
+        assert_eq!((filters.stars.min, filters.stars.max), STARS_RANGE);
+        assert!(!filters.stars.enabled);
+        assert_eq!(filters, BeatmapFilters::with_full_ranges());
+
+        let mut narrowed = RangeFilter {
+            enabled: true,
+            min: 7.0,
+            max: 3.0,
+        };
+        narrowed.normalize(STARS_RANGE);
+        assert_eq!((narrowed.min, narrowed.max), (7.0, 7.0));
+        assert!(narrowed.enabled);
+    }
+
+    #[test]
+    fn substring_match_near_end_does_not_overrun() {
+        // The needle's first letter appearing within needle.len() of the
+        // end used to slice past the haystack and panic.
+        assert!(!ascii_contains_ignore_case("Atomosphere", "extra"));
+        assert!(ascii_contains_ignore_case(
+            "Atomosphere",
+            "HERE".to_lowercase().as_str()
+        ));
+        assert!(ascii_contains_ignore_case("abc", "abc"));
+        assert!(ascii_contains_ignore_case("abc", ""));
+    }
+
+    #[test]
+    fn quick_search_matches_every_word_across_fields() {
+        let mut query = filters();
+        query.text = "camellia  EXTRA".into();
+        let map = LocalBeatmap {
+            artist: "Camellia".into(),
+            title: "Exit This Earth's Atomosphere".into(),
+            version: "Extra".into(),
+            ..Default::default()
+        };
+        assert!(query.matches_local(&map));
+        query.text = "camellia insane".into();
+        assert!(!query.matches_local(&map));
+        query.text = "   ".into();
+        assert!(query.matches_local(&map));
+        query.text = "camellia extra".into();
+        assert_eq!(query.to_osu_search(), "camellia extra");
     }
 
     #[test]

@@ -1,24 +1,26 @@
 # osu! Map Manager — Technical Details
 
 This document is the deep-dive companion to [README.md](README.md). It covers the
-per-tab behaviour, safety rules, caches and edge cases in full.
+per-page behaviour, safety rules, caches and edge cases in full.
 
 ## Basic Workflow
 
-The app is organized into tabs: `Library` (scan, filter and pick maps),
-`Collections` (build and save collections), `Fix maps` (repair, update and
-clean up), `Shrink` (compress audio, video and backgrounds), `Skin Editor`
-(preview, remix and save skins), and `Backgrounds` (one background for every
-map).
+Pages are listed in the left sidebar: `Library` (filter and pick maps),
+`Collections` (manage collections and auto-add rules), `Fix & update` (repair,
+update and remove other modes), `Shrink files` (compress audio, video and
+backgrounds), `Backgrounds` (one background for every map), and `Skins`
+(preview, remix and save skins). The bottom of the sidebar holds the global
+state every page depends on: the osu! library folder (load, rescan, change
+folder, scan options under its `⚙`), the osu! sign-in, and the app version.
 
 1. Open osu! Map Manager.
-2. Confirm the auto-detected osu! `Songs` folder (or pick a different one with `Change…`).
+2. Confirm the auto-detected osu! `Songs` folder in the sidebar (or use `Change folder`).
 3. Click `Load my maps` to read your installed beatmaps.
-4. Add one or more filters.
-5. Review the matching maps.
-6. Select the maps you want in the collection.
-7. Choose a collection name.
-8. Write `collection.db`.
+4. On the `Library` page, type in the search box and/or narrow the filter sliders.
+5. Review the matching maps; click one to open it in the inspector on the right.
+6. Tick the maps you want (`Space` toggles the open map, arrow keys move through the list).
+7. Click `Add to collection` and choose a collection, or `New collection…`.
+8. `collection.db` is written immediately (a backup is made first).
 
 The app finds your `Songs` folder automatically (the standard install location under
 `%LOCALAPPDATA%\osu!`) and derives the osu! install root from it, so it can also read
@@ -35,12 +37,15 @@ files.
 
 Filters are combined together. A map must match every active filter to appear in the result list.
 
-- Words: type an artist, title, mapper, difficulty name, or user tag. Empty means anything.
-- Difficulty: tick Stars, AR, CS, OD, HP, or BPM and drag the min/max sliders.
-- Song: type a length range in seconds and pick a game mode from the dropdown.
+- Search: every word you type must appear somewhere in the artist, title, source, mapper,
+  difficulty name or tags. Per-field boxes are under `Search specific fields`.
+- Mode: pick one game mode, or `Any`.
+- Difficulty and song: drag either end of the Stars, AR, CS, OD, HP, BPM or Length slider
+  (hold `Shift` for fine steps) or type exact values in the boxes. A range filter only
+  applies once you narrow it; maps with unknown values are hidden only while it is narrowed.
 
-The panel also shows the equivalent osu! search text, for example
-`artist=Camellia stars>=5.5 mode=osu`.
+Active filters appear as removable chips above the list. The panel also shows the
+equivalent osu! search text, for example `camellia stars>=5.5 mode=osu`.
 
 Some filters shown in the app depend on metadata that may not exist in local `.osu` files. If a
 filter such as ranked status or favourite count does not behave as expected, the map data likely
@@ -48,12 +53,16 @@ is not available locally yet.
 
 ## Writing a Collection
 
-When you write `collection.db`, osu! Map Manager creates or updates a collection with your chosen
-name and the selected maps.
+`Add to collection` in the Library adds the selected maps to an existing collection, or
+creates a new one (`New collection…` asks for a name and refuses duplicates).
 
-You can also load existing collections from `collection.db`, inspect their stored beatmap hashes,
-load one into the current selection, then add or remove scanned maps before saving it back. Editing
-the name of a loaded collection before saving renames that collection.
+The `Collections` page lists every collection in `collection.db`. For the open collection
+you can rename or delete it, add the current selection, replace its contents with the
+selection, load it into the selection, remove single maps, and set up auto-add: its own
+rule editor (search words, mode, difficulty and song ranges, specific fields — or `Copy from
+Library`) decides which newly downloaded maps are added after each scan, and shows how many
+maps in your library match the rules today. `Restore backup…`
+puts the previous `collection.db` back.
 
 Before writing:
 
@@ -68,14 +77,14 @@ After writing, start osu! and check the Collections tab.
 The app can detect installed maps that reference missing required files, such as missing audio or
 background files.
 
-Open the `Fix maps` tab to fix them. Each affected beatmapset lists its missing files
-and has its own `Repair this set` button (or use `Repair all`). Repair redownloads the
+Open the `Fix & update` page to fix them. Each affected beatmapset lists its missing files
+and has its own `Repair` button (or use `Repair all`). Repair redownloads the
 beatmapset through the built-in backend and restores only the missing files,
 so your local scores and edits are left untouched. The log reports where each download came from
 and which files were restored; repaired folders are rescanned automatically afterwards.
 
 If you deleted beatmap backgrounds yourself to save space, turn on `Ignore missing backgrounds`
-(sidebar `⚙ Advanced` section, or the `Fix maps` tab): missing-background findings then
+(on the `Fix & update` page): missing-background findings then
 disappear from the issue counts, lists and repair jobs, while missing audio is still reported.
 The choice is saved per library.
 
@@ -90,7 +99,7 @@ Your osu! OAuth app must have its callback URL set to exactly
 ## Updating Outdated Maps
 
 osu! marks maps with `update to latest version` when the installed `.osu` file no longer matches
-the online version. The `Fix maps` tab has an `Update outdated beatmaps` section that
+the online version. The `Fix & update` page has an `Update outdated maps` card that
 does the same comparison in bulk:
 
 1. Click `Check for updates`. The app compares every installed difficulty that has an online
@@ -108,9 +117,9 @@ beatmap id cannot be checked.
 
 ## Cleaning up Non-Standard Modes
 
-The `Fix maps` tab has a `Clean up non-std modes` section that removes natively mapped
-taiko, catch, and mania `.osu` files from your library. Tick the modes you want gone, then
-click `Delete selected non-std maps` and confirm.
+The `Fix & update` page has a `Remove taiko, catch and mania difficulties` card that removes
+natively mapped taiko, catch, and mania `.osu` files from your library. Nothing is ticked by
+default; tick the modes you want gone, then click `Delete N difficulties…` and confirm.
 
 Converted maps share the original std `.osu` file, so only natively mapped taiko/catch/mania
 files can appear here — the original std difficulties are never touched. Deletion is
@@ -119,7 +128,7 @@ selection matches what you want before confirming.
 
 ## Editing Skins
 
-The `Skin Editor` tab lists the skins found in your `<osu root>/Skins` folder and previews
+The `Skins` page lists the skins found in your `<osu root>/Skins` folder and previews
 each one with a mock gameplay view drawn from the skin's own elements — hit circles with the
 `skin.ini` combo colours, approach circles, combo numbers and a moving cursor, honouring the
 `skin.ini` switches that visibly change circles and the cursor.
@@ -135,7 +144,7 @@ From there you can:
 
 ## Shrinking Beatmap Assets
 
-The `Shrink` tab compresses song audio, background video/images and skins to save disk:
+The `Shrink files` page compresses song audio, background video/images and skins to save disk:
 
 1. Scan your library, then open `Shrink` and click `Analyze library` (and optionally
    `Analyze skins` for `<osu root>/Skins`).
@@ -157,7 +166,7 @@ Rules that keep the library safe:
 - Anything convertible only via a rename (`.flv` video, `.wav` song audio) is
   skipped outright rather than risking checksum changes.
 - Each folder is zipped under `.osu-map-manager/shrink-backups` first; restore any
-  backup from the tab if something looks wrong in-game.
+  backup from the page if something looks wrong in-game.
 - Optional extras, both default off: delete media nothing references, and remove
   background videos entirely (the game shows the background image instead).
 - Skins get a pixels-exact pass only (same names, same dimensions, tighter encodes);
@@ -165,7 +174,7 @@ Rules that keep the library safe:
 
 ## Backgrounds: One Background for Every Beatmap
 
-The `Backgrounds` tab applies one change across the whole scanned library. Its first tool
+The `Backgrounds` page applies one change across the whole scanned library. Its first tool
 replaces the background of every beatmap with a single image — **without ever altering
 `.osu` or `.osb` files**:
 
@@ -175,13 +184,13 @@ replaces the background of every beatmap with a single image — **without ever 
 3. For every background file the scanned charts reference, the image content is
    overwritten with the imported image — re-encoded to match each file's extension
    (`.jpg` targets get JPEG, `.png` targets get PNG, past 1920px wide it is
-   downscaled like the Shrink tab), so every difficulty shows the same background.
+   downscaled like `Shrink files`), so every difficulty shows the same background.
 
 Because chart files are only ever *read*, map checksums do not change: local scores
 keep matching, osu! keeps submitting scores, and collections stay valid. Sprite and
 video lines are ignored — storyboard art is never touched. Charts without a
 background line keep their look (adding one would require editing the chart). The
-app rescans the library automatically when the job finishes, and the tab shows
+app rescans the library automatically when the job finishes, and the page shows
 per-folder progress, an activity log, and per-folder failures if a set folder went
 missing since the scan.
 
@@ -213,12 +222,12 @@ data so the attempt can be repeated.
 
 ## Exporting a Map List
 
-Use `Export list` when you want a plain-text (TSV) list of the selected maps before saving a collection.
+Use `Export list (TSV)…` in the selection bar's `☰` menu when you want a plain-text (TSV) list of the selected maps before saving a collection.
 
 ## Updating the App
 
-The `⚙` button in the top bar opens an `App update` window that checks GitHub Releases
-for a newer version. If one is available, `Download & restart` fetches it, replaces the app
+`Check for updates` at the bottom of the sidebar (next to the version number) checks
+GitHub Releases for a newer version; when one is known it turns into `Update to vX.Y.Z`. If one is available, `Download & restart` fetches it, replaces the app
 executable, and restarts the app automatically. Checking is manual; nothing happens in the
 background. The setup exe attached to each release handles fresh installs and
 manual upgrades; the updater always swaps the executable from the release zip.
